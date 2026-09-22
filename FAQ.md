@@ -1,0 +1,207 @@
+# FAQ
+
+## General
+
+**Q: What is IntegrationEngine?**
+
+A: A Symfony bundle that handles external API integrations. It provides:
+- Multi-protocol support (REST, GraphQL, CSV, webhooks)
+- Middleware pipeline (retry, rate limit, logging)
+- Parallel request batching (sendMany)
+- Type-safe configuration
+- Webhook verification (HMAC)
+
+See [IntegrationEngine GitHub](https://github.com/CarlosGude/integrationEngine).
+
+**Q: Do I need a database to run this demo?**
+
+A: No. Doctrine was removed (T-11) because the demo focuses on **API integration**, not data persistence. The app reads from TMDB, Stripe, etc., and publishes real-time updates via Mercure.
+
+**Q: Can I use this as a template for my app?**
+
+A: Only if your app also doesn't need persistence. This demo is a **learning tool** for IntegrationEngine patterns. For real apps with databases, add Doctrine back and create domain aggregates.
+
+---
+
+## Setup & Local Development
+
+**Q: `make up` fails. What do I do?**
+
+A:
+```bash
+docker compose config -q    # Validate YAML
+docker compose ps           # Check services
+docker compose logs php     # See PHP errors
+docker compose down && docker compose up -d --wait
+```
+
+**Q: I don't see movies on /en/store. Why?**
+
+A: You need a TMDB API token:
+1. Go to https://www.themoviedb.org/settings/api
+2. Create an app (free tier)
+3. Copy your "API Read Access Token"
+4. Set in `.env.local`: `TMDB_ACCESS_TOKEN=your_token_here`
+5. Restart: `docker compose restart php`
+
+Without it, the /en/store page loads but movies stay blank.
+
+**Q: How do I run tests locally?**
+
+A:
+```bash
+make test          # Run all 65 tests (~0.26s)
+make test TEST=tests/Catalog/...  # Run specific test
+```
+
+**Q: Code quality checks won't pass. Help?**
+
+A:
+```bash
+make cs-fix        # Auto-fix code style
+make stan          # Show static analysis errors
+make deptrac       # Show architecture violations
+```
+
+---
+
+## API Integration
+
+**Q: How do I add a new integration (e.g., Zapier)?**
+
+A:
+1. Create `src/Integrations/Zapier/` with an Action class
+2. Declare in `config/packages/integration_engine.yaml`:
+   ```yaml
+   integrations:
+     zapier:
+       base_url: https://hooks.zapier.com
+       client: rest
+       headers:
+         Authorization: Bearer ${ZAPIER_TOKEN}
+   ```
+3. Use it: `$engine->send(integration: 'zapier', action: MyAction::class)`
+4. Test with `make test`
+
+**Q: Why is sendMany() 5-13x faster?**
+
+A: It makes HTTP requests in parallel, not serial. The engine uses `CurlMultiHandle` to send multiple requests concurrently. Fetching 20 movies from TMDB takes ~230ms parallel vs ~2000ms serial.
+
+**Q: Can I use my own HTTP client?**
+
+A: Yes. Implement `ClientAdapterInterface` and register it as a service. See `src/Billing/Infrastructure/Http/FormEncodedClientAdapter.php` for an example (Stripe's form-encoded style).
+
+**Q: How do I handle timeouts?**
+
+A: The middleware pipeline catches them:
+
+```php
+class RetryMiddleware extends AbstractClientMiddleware
+{
+    // Retries with exponential backoff
+    // Logs timeout errors
+    // Falls back gracefully
+}
+```
+
+---
+
+## Real-Time & Webhooks
+
+**Q: How does Mercure work?**
+
+A: It's a WebSocket hub for real-time updates:
+- Backend publishes: `hub->publish(new Update(topics: 'admin/metrics', ...))`
+- Browser listens: `new EventSource('/mercure?topics=admin/metrics')`
+- When backend publishes, browser gets instant update (no polling)
+
+Used for live request metrics and payment confirmations.
+
+**Q: Can I test webhooks locally?**
+
+A: Yes, use Stripe's test events:
+```bash
+curl -X POST http://localhost:8080/webhook/stripe \
+  -H "Content-Type: application/json" \
+  -d '{...webhook payload...}'
+```
+
+Or use ngrok to expose your local server to Stripe:
+```bash
+ngrok http 8080
+# Register http://xxx.ngrok.io/webhook/stripe in Stripe dashboard
+```
+
+**Q: Is the webhook endpoint secure?**
+
+A: Yes. It verifies HMAC signature + timestamp. Only Stripe webhooks (with valid signature) are accepted.
+
+---
+
+## Deployment
+
+**Q: Can I deploy this to production?**
+
+A: Yes. Follow [Deployment](Deployment). Key steps:
+1. Create `.env.local` with production secrets
+2. Run `composer install --no-dev --optimize-autoloader`
+3. Set up Nginx with `docker/nginx.conf` as reference
+4. Set up HTTPS (Let's Encrypt)
+5. Configure CI/CD for auto-deploy on git push
+
+**Q: What about database backups?**
+
+A: Not needed (no database). Backup `.env.local` (stores secrets).
+
+**Q: How much server capacity do I need?**
+
+A: Minimal:
+- t3.small (1 vCPU, 2GB RAM) is enough for < 100 requests/min
+- t3.medium (2 vCPU, 4GB RAM) for < 1000 requests/min
+- Add Redis for caching if scaling further
+
+---
+
+## Performance
+
+**Q: How fast is the app?**
+
+A: Metrics:
+- TTFB: ~150ms (cached)
+- /en/store: ~500ms (20 parallel API calls)
+- Tests: 0.26s (65 tests)
+- CI/CD: ~2min (8 jobs)
+
+**Q: How many concurrent requests can it handle?**
+
+A: Depends on PHP-FPM pool size. Default config handles ~20 concurrent.
+
+For high throughput, use async workers:
+```bash
+bin/console messenger:consume async -vv
+```
+
+---
+
+## Contributing
+
+**Q: I found a bug. How do I report it?**
+
+A: Open an issue on [GitHub](https://github.com/CarlosGude/integrationEngine-demo/issues).
+
+**Q: Can I submit a PR?**
+
+A: Yes! See [Contributing](Contributing) for workflow.
+
+**Q: What can I contribute?**
+
+A: Examples:
+- New integration (Shopify, Twilio, Slack)
+- Better error handling
+- Performance improvements
+- Documentation
+- Tests for edge cases
+
+---
+
+**[← Back to Home](Home)**
