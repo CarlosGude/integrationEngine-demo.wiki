@@ -1,247 +1,245 @@
 # API Integrations
 
-The demo uses **4 different protocols** to show how IntegrationEngine handles diverse API styles.
+The demo implements **4 protocols** with the same Action → Mapper → Response shape. Only TMDB and Stripe are actually reachable from the running app — see the reachability note on each section.
 
-## 1. TMDB — REST API (JSON)
+## 1. TMDB — REST API (JSON) — **live**
 
-**Purpose:** Fetch movie details  
-**Protocol:** REST over HTTPS  
-**Authentication:** Bearer token  
-**Response:** JSON
+**Purpose:** Fetch movie details
+**Protocol:** REST over HTTPS
+**Authentication:** Bearer token
+**Reachable via:** `GET /{_locale}/store` (storefront)
 
-### How It Works
+### The Action
 
 ```php
 // src/Integrations/Tmdb/GetMovie/GetMovieAction.php
-class GetMovieAction extends AbstractIntegrationAction
+final class GetMovieAction extends AbstractAction
 {
-    public function execute(Request $request): Response
-    {
-        // 1. Engine sends request to https://api.themoviedb.org/3/movie/{id}
-        // 2. Response is a JSON object: {id, title, overview, vote_average, ...}
-        // 3. GetMovieMapper transforms to Movie domain aggregate
-        // 4. Return Response with Movie object
-    }
+    public static function getName(): string { return 'get_movie'; }
+    public static function hasResponse(): bool { return true; }
+    public static function mapper(): string { return GetMovieMapper::class; }
 }
 ```
 
-### Parallel Fetching
+Actions carry no HTTP logic — method, path, and auth live in `src/Integrations/Tmdb/Tmdb.yaml`. The engine builds the request from that YAML plus the action's context.
+
+### Parallel Fetching (real, live in the storefront)
 
 ```php
 // src/Catalog/Application/MovieCatalogGateway.php
-public function sendMany(array $movieIds): array
+public function getMoviesByIdBatch(array $movieIds): array
 {
-    return $this->engine->sendMany(
-        movies: $movieIds,
-        integration: 'tmdb',
-        action: GetMovieAction::class
-    );
-    // Engine sends 20 HTTP requests in parallel
-    // ~230ms total (vs ~2000ms serial)
-}
-```
+    $engine = $this->integrationRegistry->get('tmdb');
 
-### Configuration
-
-```yaml
-integrations:
-  tmdb:
-    base_url: https://api.themoviedb.org/3
-    client: rest
-    headers:
-      Authorization: Bearer ${TMDB_ACCESS_TOKEN}
-    config_path: '%kernel.project_dir%/src/Integrations/Tmdb/Config.yaml'
-```
-
-**Test:** `GET /en/store` → 20 movies loaded in parallel
-
----
-
-## 2. Stripe — REST API (form-urlencoded)
-
-**Purpose:** Process payments  
-**Protocol:** POST with form-urlencoded body  
-**Authentication:** Secret key  
-**Response:** JSON
-
-### Payment Flow
-
-```php
-// src/Billing/Actions/CreatePaymentIntentAction.php
-$response = $engine->send(
-    integration: 'stripe',
-    action: CreatePaymentIntentAction::class,
-    payload: ['amount' => 2999, 'currency' => 'usd']
-);
-// Body is sent as: amount=2999&currency=usd (form-encoded)
-// Not JSON — Stripe's form API style
-```
-
-### Webhook Handler
-
-```php
-// src/Controller/MercureUpdateController.php
-public function handleStripeWebhook(Request $request): Response
-{
-    $payload = json_decode($request->getContent(), true);
-    
-    // 1. Engine verifies HMAC signature
-    // 2. Checks timestamp (prevent replay)
-    // 3. Payload is authentic
-    
-    if ($payload['type'] === 'payment_intent.succeeded') {
-        // Publish to Mercure: "payment confirmed"
-        $this->hub->publish(new Update(
-            topics: 'admin/payments',
-            data: json_encode([...])
-        ));
+    $requests = [];
+    foreach ($movieIds as $movieId) {
+        $requests[$movieId] = new EngineRequest(
+            actionName: 'get_movie',
+            context: DefaultActionContext::create(['movie_id' => $movieId]),
+        );
     }
-    
-    return new JsonResponse(['success' => true]);
+
+    $results = $engine->sendMany($requests); // parallel, ~5-13x faster than serial
+    // ... map each GetMovieResponse into a Movie, missing ones become null
 }
 ```
 
 ### Configuration
 
 ```yaml
-integrations:
-  stripe:
-    base_url: https://api.stripe.com/v1
-    client_service: stripe_adapter  # Custom adapter (form-encoded)
-    headers:
-      Authorization: Bearer ${STRIPE_SECRET_KEY}
+integration_engine:
+  integrations:
+    tmdb:
+      base_url: 'https://api.themoviedb.org'
+      headers:
+        Authorization: 'Bearer %env(TMDB_ACCESS_TOKEN)%'
+      config_path: '%kernel.project_dir%/src/Integrations/Tmdb/Tmdb.yaml'
+      middlewares:
+        - app.middleware.rate_limit
 ```
 
-**Test:** `POST /webhook/stripe` with Stripe test event
+**Try it:** `GET /en/store` → 20 movies loaded in parallel.
 
 ---
 
-## 3. Countries — GraphQL API
+## 2. Stripe — form-urlencoded outbound + inbound webhook — **live, but CLI-only**
 
-**Purpose:** Fetch geographic data  
-**Protocol:** GraphQL  
-**Authentication:** None (public API)  
-**Response:** JSON (GraphQL structure)
+**Purpose:** Process payments
+**Outbound protocol:** POST with form-urlencoded body (Stripe's API doesn't accept JSON)
+**Inbound protocol:** webhook, HMAC-signed
+**Reachable via:** `bin/console billing:simulate-rental` — there is **no web route** for this.
 
-### GraphQL Query
+### Creating a Payment Intent
+
+```php
+// src/Billing/Application/RentalPaymentGateway.php
+public function rentMovie(int $movieId, int $amountCents = 500, string $currency = 'usd'): RentalPayment
+{
+    $response = $this->stripe->createPaymentIntent($amountCents, $currency, ['movie_id' => $movieId]);
+
+    return RentalPayment::fromInfrastructure(
+        paymentIntentId: $response->id(),
+        movieId: $movieId,
+        amountCents: $amountCents,
+        currency: $currency,
+        status: $response->status(),
+        clientSecret: $response->clientSecret(),
+    );
+}
+```
+
+`RentalPayment` is a `final readonly` DTO — nothing is persisted, there's no status to transition later.
+
+### The Real Webhook Handler
+
+```php
+// src/Integrations/Stripe/Webhook/StripePaymentIntentConsumer.php
+#[AsRemoteEventConsumer('stripe')]
+final readonly class StripePaymentIntentConsumer implements ConsumerInterface
+{
+    use ConsumesWebhookEvents;
+
+    protected function mapper(): AbstractWebhookMapper
+    {
+        return new StripePaymentIntentMapper();
+    }
+}
+```
+
+`POST /webhook/stripe` is handled by **Symfony's own webhook controller**, which verifies the `Stripe-Signature` HMAC, hands the payload to this consumer, which maps it to a typed `StripePaymentIntentEvent` and dispatches it. The only listener:
+
+```php
+// src/Billing/Infrastructure/EventListener/StripePaymentIntentEventListener.php
+#[AsEventListener(event: StripePaymentIntentEvent::class)]
+public function onStripePaymentIntentSucceeded(StripePaymentIntentEvent $event): void
+{
+    $this->logger->info('Stripe payment intent succeeded', [/* ... */]);
+}
+```
+
+That's the entire handler. Signature verification and payload mapping are real; nothing downstream of the log line happens — no stored transaction, no browser update.
+
+> **Not this:** `src/Controller/MercureUpdateController.php` also has a `handleStripeWebhook()` method that publishes to Mercure. It is **not** wired to `/webhook/stripe` — it's a separate, unreachable endpoint (`/api/mercure/webhook`) left over from an unrelated earlier prototype. Don't confuse the two.
+
+### Configuration
+
+```yaml
+integration_engine:
+  integrations:
+    stripe:
+      client_service: app.client.stripe   # custom client — Stripe needs form-urlencoded, not JSON
+      config_path: '%kernel.project_dir%/src/Integrations/Stripe/Stripe.yaml'
+```
+
+**Try it:** `bin/console billing:simulate-rental 550` (rents "Fight Club"). Add `--chaos` to inject random timeouts/rate-limit failures and see the resilience code run for real.
+
+---
+
+## 3. Countries — GraphQL API — **implemented, unreachable**
+
+**Purpose:** Fetch geographic data
+**Protocol:** GraphQL
+**Authentication:** None (public API)
+
+### The Action
 
 ```php
 // src/Integrations/Countries/GetCountries/GetCountriesAction.php
-$query = <<<'GQL'
+final class GetCountriesAction extends AbstractAction
 {
-  countries {
-    code
-    name
-    continent { name }
-  }
-}
-GQL;
+    public static function getName(): string { return 'get_countries'; }
+    public static function mapper(): string { return GetCountriesMapper::class; }
 
-$response = $engine->send(
-    integration: 'countries',
-    action: GetCountriesAction::class,
-    payload: ['query' => $query]
-);
+    public static function getGraphQLQuery(): string
+    {
+        return <<<'GRAPHQL'
+        { countries { code name continent { name } } }
+        GRAPHQL;
+    }
+}
 ```
 
 ### Configuration
 
 ```yaml
-integrations:
-  countries:
-    base_url: https://countries.trevorblades.com
-    client: graphql  # GraphQL adapter
-    config_path: '%kernel.project_dir%/src/Integrations/Countries/Countries.yaml'
+integration_engine:
+  integrations:
+    countries:
+      base_url: 'https://countries.trevorblades.com'
+      client: graphql
+      config_path: '%kernel.project_dir%/src/Integrations/Countries/Countries.yaml'
 ```
 
-**Status:** Commented out (no active consumer in demo)
+**Reachability, verified by reading the code:** this integration *is* registered, and it's unit-tested (`GetCountriesMapperTest`), but nothing else in `src/` calls `get_countries` — no controller, no console command, no tour snippet. It demonstrates the GraphQL client shape; it isn't part of any user-facing flow today.
 
 ---
 
-## 4. Supplier — CSV File (Text)
+## 4. Supplier — CSV File (Text) — **implemented, unreachable, not even registered**
 
-**Purpose:** Fetch pricing data  
-**Protocol:** HTTP GET (returns text)  
-**Authentication:** None  
-**Response:** CSV (pipe-separated)
+**Purpose:** Fetch pricing data
+**Protocol:** HTTP GET returning CSV text
+
+### The Facade
+
+```php
+// src/Integrations/Supplier/SupplierIntegration.php
+final readonly class SupplierIntegration
+{
+    public function getPrices(): GetPricesResponse
+    {
+        $engine = $this->registry->get('supplier'); // would throw: 'supplier' isn't registered
+        return $engine->send('get_prices');
+    }
+}
+```
 
 ### CSV Parsing
 
 ```php
 // src/Pricing/Infrastructure/Http/CsvClientAdapter.php
-private static function columns(string $line): array
+final class CsvClientAdapter implements CsvClientAdapterInterface
 {
-    return array_map(
-        fn (?string $value): string => (string) $value,
-        str_getcsv($line, ',', '"', ''),  // No escape char (RFC 4180)
-    );
+    public function parseCSV(string $csvContent): array
+    {
+        // splits lines, first row is the header, str_getcsv per row
+    }
 }
 ```
 
-### Configuration
-
-```yaml
-integrations:
-  supplier:
-    base_url: https://supplier.example.com
-    client: rest  # Uses standard REST client
-    config_path: '%kernel.project_dir%/src/Integrations/Supplier/Supplier.yaml'
-```
-
-**Test:** `GET /en/store` displays pricing from CSV
+**Reachability, verified by reading the code:** `config/packages/integration_engine.yaml` has **no `supplier:` entry at all**. Calling `SupplierIntegration::getPrices()` today would fail at `IntegrationRegistry::get('supplier')`. It's covered by a mapper unit test (`GetPricesMapperTest`), which tests the mapper directly and never goes through the registry — that's why this gap doesn't surface as a failing test.
 
 ---
 
-## Middleware Pipeline
-
-All integrations pass through:
-
-### 1. **Rate Limiting**
+## Middleware (the one that's actually live)
 
 ```php
-// Prevent API throttling
-class RateLimitMiddleware extends AbstractClientMiddleware
+// src/Shared/Infrastructure/Middleware/RateLimitMiddleware.php — wired to tmdb
+final class RateLimitMiddleware extends AbstractClientMiddleware
 {
-    public function process(Request $request, callable $next): Response
+    private const MAX_REQUESTS_PER_SECOND = 40;
+
+    public function process(AbstractAction $action, ?ActionContextInterface $context, ?RequestHeadersInterface $headers, callable $next): array
     {
-        sleep(0.1); // 100ms delay between requests
-        return $next($request);
+        $this->checkRateLimit(); // throws RuntimeException past 40 req/s
+        return $next($action, $context, $headers);
     }
 }
 ```
 
-### 2. **Retry on Failure**
-
-```php
-// Exponential backoff: 1s, 2s, 4s, 8s
-class RetryMiddleware extends AbstractClientMiddleware
-{
-    public function process(Request $request, callable $next): Response
-    {
-        for ($attempt = 0; $attempt < 4; $attempt++) {
-            try {
-                return $next($request);
-            } catch (HttpException $e) {
-                if ($attempt === 3) throw $e;
-                sleep(2 ** $attempt);
-            }
-        }
-    }
-}
-```
+`RetryMiddleware` (exponential backoff, 100ms/200ms/400ms, transient-vs-permanent error classification) is real and tested, but isn't attached to any integration's `middlewares:` list — it only runs when invoked directly, via `billing:simulate-rental --chaos`.
 
 ---
 
 ## Comparison
 
-| Feature | TMDB (REST) | Stripe (form) | Countries (GraphQL) | Supplier (CSV) |
+| Feature | TMDB (REST) | Stripe (form + webhook) | Countries (GraphQL) | Supplier (CSV) |
 |---------|------------|---------------|-------------------|----------------|
-| Protocol | REST/JSON | REST/form-encoded | GraphQL/JSON | HTTP/Text |
+| Protocol | REST/JSON | REST/form-encoded + webhook | GraphQL/JSON | HTTP/CSV text |
 | Auth | Bearer token | Secret key | None | None |
-| Endpoint | `/3/movie/{id}` | `/v1/payment_intents` | GraphQL query | CSV URL |
-| Response | JSON object | JSON object | JSON (GraphQL) | CSV text |
-| Parallelism | ✅ Yes (sendMany) | ❌ No (webhooks) | ✅ Yes | ✅ Yes |
-| Error handling | Retry middleware | Webhook verification | Retry + fallback | Rate limit |
+| Registered in `integration_engine.yaml` | ✅ | ✅ | ✅ | ❌ |
+| Called from anywhere in `src/` | ✅ (storefront) | ✅ (CLI command) | ❌ | ❌ |
+| Unit tests | ✅ | ✅ | ✅ | ✅ |
+| Parallelism | ✅ `sendMany()` | ❌ (single request) | Untested in practice (unreachable) | Untested in practice (unreachable) |
 
 ---
 

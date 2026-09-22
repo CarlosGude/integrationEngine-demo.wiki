@@ -78,7 +78,7 @@ Leave blank to use demo data (movies won't load from TMDB).
 
 ## Quick Tests
 
-**Run the test suite (65 tests, ~0.26s):**
+**Run the test suite (169 tests):**
 ```bash
 make test
 ```
@@ -97,8 +97,8 @@ make qa
 
 ## Project Structure
 
-- **`src/`** — Application code (4 integrations: TMDB, Stripe, Supplier, Countries)
-- **`tests/`** — 65 unit + functional tests
+- **`src/`** — Application code (4 integrations implemented: TMDB, Stripe, Supplier, Countries — only TMDB and Stripe are actually called from anywhere, see [FAQ](FAQ))
+- **`tests/`** — 169 unit + functional tests
 - **`config/`** — Symfony bundle configuration
 - **`public/`** — Frontend assets (Twig templates)
 - **`docs/`** — Full documentation suite
@@ -107,8 +107,8 @@ make qa
 
 - Read **[Architecture](Architecture)** to understand the design
 - Explore **[API Integrations](API-Integrations)** to see how each protocol works
-- Visit the **[FAQ](FAQ)** for common questions
-- Run the interactive tour at http://localhost:8080/en/tour/
+- Visit the **[FAQ](FAQ)** for common questions — including what the tour's "Run" button doesn't do yet
+- Browse the tour at http://localhost:8080/en/tour/the-problem (real code snippets; "Run" is not yet implemented)
 
 ## Troubleshooting
 

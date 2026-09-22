@@ -35,7 +35,7 @@ Implement GetWebhook action for Zapier API.
 - Validate signature
 - Dispatch event to Billing listener
 
-Tests: 2 new, all 65 passing"
+Tests: 2 new, all passing"
 ```
 
 **4. Push and open PR:**
@@ -49,9 +49,17 @@ Then open PR on GitHub.
 - **Style:** PHP-CS-Fixer (run `make cs-fix`)
 - **Types:** PHPStan level max (run `make stan`)
 - **Architecture:** Deptrac (run `make deptrac`)
-- **Tests:** 65+ passing (run `make test`)
+- **Tests:** 169 passing (run `make test`)
 
 ## What to Contribute
+
+The biggest, most valuable gaps right now (see [FAQ](FAQ) and `PLAN.md` for details):
+
+### High-impact
+- **Make the tour's "Run" button actually run something** — `TourController::run()` is currently a stub. This is the single biggest gap between what the demo appears to do and what it does.
+- Wire `SupplierIntegration` (CSV) into `integration_engine.yaml` and call it from somewhere real
+- Give the `countries` (GraphQL) integration an actual caller
+- Wire `RetryMiddleware`/`CircuitBreaker` into the live `middlewares:` pipeline, not just the CLI chaos command
 
 ### Easy (good for first-time contributors)
 - Fix typos in docs
@@ -61,7 +69,6 @@ Then open PR on GitHub.
 
 ### Medium
 - Add a new integration (Shopify, Twilio, etc.)
-- Write middleware (circuit breaker, caching, etc.)
 - Improve resilience patterns
 
 ### Hard

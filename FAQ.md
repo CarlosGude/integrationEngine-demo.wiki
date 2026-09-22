@@ -6,20 +6,32 @@
 
 A: A Symfony bundle that handles external API integrations. It provides:
 - Multi-protocol support (REST, GraphQL, CSV, webhooks)
-- Middleware pipeline (retry, rate limit, logging)
-- Parallel request batching (sendMany)
+- Middleware pipeline (rate limiting is live in this demo; retry/circuit-breaker exist but aren't wired)
+- Parallel request batching (`sendMany()`)
 - Type-safe configuration
 - Webhook verification (HMAC)
 
 See [IntegrationEngine GitHub](https://github.com/CarlosGude/integrationEngine).
 
+**Q: Does the tour's "Run" button actually execute the code shown?**
+
+A: **No, not yet.** `TourController::run()` (`src/Controller/TourController.php`) is a stub — it returns a fixed `{"success": true}` and an empty trace for every step, no matter which one you click. The source has a literal comment: `// This is a placeholder - actual step execution would happen here`. The code snippets themselves are real (extracted live from source, so they can't drift from the actual implementation) — but clicking Run doesn't run them. This is the most important thing to know before exploring the tour.
+
+**Q: Which integrations actually work if I click around the app?**
+
+A: Only two, out of four implemented:
+- **TMDB (REST)** — fully live, powers `/en/store`.
+- **Stripe (form-urlencoded + webhook)** — live, but only from the CLI: `bin/console billing:simulate-rental`. There's no web route to rent a movie.
+- **Supplier (CSV)** — implemented and unit-tested, but not even registered in `config/packages/integration_engine.yaml`. Calling it would fail.
+- **Countries (GraphQL)** — implemented, registered, and unit-tested, but nothing in the codebase calls it.
+
 **Q: Do I need a database to run this demo?**
 
-A: No. Doctrine was removed (T-11) because the demo focuses on **API integration**, not data persistence. The app reads from TMDB, Stripe, etc., and publishes real-time updates via Mercure.
+A: No, and you never will — persistence was deliberately descoped, not just deferred. The demo focuses on **API integration patterns**, not data storage: no rentals, no payment history, and no webhook log are ever saved. The Stripe webhook handler verifies and maps events for real, then just logs them (`StripePaymentIntentEventListener`) — nothing is written to disk or pushed live to the browser on that path.
 
 **Q: Can I use this as a template for my app?**
 
-A: Only if your app also doesn't need persistence. This demo is a **learning tool** for IntegrationEngine patterns. For real apps with databases, add Doctrine back and create domain aggregates.
+A: As an example of IntegrationEngine's Action/Mapper/Response pattern, yes. As a template for a real rental app, no — you'd need to add persistence, wire up the missing integrations, and replace the tour's stubbed "Run" endpoint with real execution.
 
 ---
 
@@ -50,7 +62,7 @@ Without it, the /en/store page loads but movies stay blank.
 
 A:
 ```bash
-make test          # Run all 65 tests (~0.26s)
+make test          # Run all 169 tests
 make test TEST=tests/Catalog/...  # Run specific test
 ```
 
@@ -89,7 +101,7 @@ A: It makes HTTP requests in parallel, not serial. The engine uses `CurlMultiHan
 
 **Q: Can I use my own HTTP client?**
 
-A: Yes. Implement `ClientAdapterInterface` and register it as a service. See `src/Billing/Infrastructure/Http/FormEncodedClientAdapter.php` for an example (Stripe's form-encoded style).
+A: Yes. Implement `ClientAdapterInterface` and register it as a service. See `src/Pricing/Infrastructure/Http/CsvClientAdapter.php` for an example (parses CSV instead of JSON). Stripe's form-encoded style is handled by the engine's own built-in adapter (`app.client.stripe`), not a custom one in this repo.
 
 **Q: How do I handle timeouts?**
 
@@ -110,12 +122,9 @@ class RetryMiddleware extends AbstractClientMiddleware
 
 **Q: How does Mercure work?**
 
-A: It's a WebSocket hub for real-time updates:
-- Backend publishes: `hub->publish(new Update(topics: 'admin/metrics', ...))`
-- Browser listens: `new EventSource('/mercure?topics=admin/metrics')`
-- When backend publishes, browser gets instant update (no polling)
+A: In general, it's a WebSocket/SSE hub for real-time updates — the backend publishes via `HubInterface::publish(new Update(topics: ..., data: ...))`, and a subscribed browser gets the update instantly via `EventSource`.
 
-Used for live request metrics and payment confirmations.
+**In this repo specifically**, that mechanism is only used by a standalone demo page (`public/mercure-demo.html`, served by `MercureUpdateController`) — a leftover from an earlier, unrelated prototype (its topics are named `admin/payments`, `admin/transactions`; the page's own `<title>` still says "TransactionEngine"). It is **not** used for payment confirmations or request metrics anywhere in the actual Catalog, Billing, or Tour code — those flows don't publish to Mercure at all.
 
 **Q: Can I test webhooks locally?**
 
@@ -167,19 +176,15 @@ A: Minimal:
 **Q: How fast is the app?**
 
 A: Metrics:
-- TTFB: ~150ms (cached)
-- /en/store: ~500ms (20 parallel API calls)
-- Tests: 0.26s (65 tests)
+- /en/store: ~300-600ms for 20 movies in parallel (vs ~4000ms doing them serially)
+- Tests: 169 tests, 638 assertions
 - CI/CD: ~2min (8 jobs)
 
 **Q: How many concurrent requests can it handle?**
 
-A: Depends on PHP-FPM pool size. Default config handles ~20 concurrent.
+A: Depends on PHP-FPM pool size — no specific tuning has been done for this demo.
 
-For high throughput, use async workers:
-```bash
-bin/console messenger:consume async -vv
-```
+There is **no async worker to scale into**: `config/packages/messenger.yaml` only configures the `sync://` transport (no queue). `bin/console messenger:consume async` would fail — there's no `async` transport to consume.
 
 ---
 
